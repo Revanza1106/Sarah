@@ -218,6 +218,32 @@ you:
 `cargo test` runs 12 unit tests: argument validation, history trimming, tool
 result truncation, and queue limits.
 
+### Browser test page (voice + chat)
+
+`static/index.html` is a bare-bones page for other testers to try the chatbot
+with voice, served by the Rust binary itself at `/` when
+`DEV_TOOLS_ENABLED=true` (already set in `docker-compose.yml`). It mints its
+own token via `POST /ai/dev-token` on load, so there's nothing to configure.
+
+- **Wake word:** say "**Halo Sarah**", then your command, either in one
+  breath ("Halo Sarah, which TV is offline?") or as two separate utterances —
+  the page waits up to 8 seconds for the command after the wake word alone.
+- **Text input** is always available as a fallback, including on browsers
+  without speech support.
+- The mic is paused automatically while the bot is speaking (TTS), so it
+  doesn't hear itself and re-trigger the wake word.
+- Recognition restarts itself if Chrome stops it after a silence — this is
+  normal Web Speech API behavior, not a bug.
+
+Requirements: Chrome or Edge (Web Speech API isn't well supported elsewhere),
+and a secure context. `http://localhost:8086` qualifies as-is; if a tester
+opens this from another machine over plain `http://`, the browser blocks mic
+access silently. Use a tunnel (`cloudflared`, `ngrok`) for that case.
+
+`DEV_TOOLS_ENABLED` must be turned off (remove it from `docker-compose.yml`)
+before this is exposed anywhere beyond your own machine: anyone who can reach
+`/ai/dev-token` gets a valid chat token for every registered tool.
+
 ## Notes
 
 Capacity limit. The LLM infrastructure serves only 2 parallel generations for

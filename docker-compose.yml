@@ -9,8 +9,11 @@ services:
       - "8086:8080"
     env_file:
       - ./ai-service/.env
+    environment:
+      - DEV_TOOLS_ENABLED=true
     volumes:
       - ./ai-service/connectors:/app/connectors:ro
+      - ./ai-service/static:/app/static:ro
     mem_limit: 512m
     cpus: 1.0
     extra_hosts:

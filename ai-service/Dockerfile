@@ -37,12 +37,14 @@ RUN useradd --system --uid 10001 --create-home appuser
 WORKDIR /app
 COPY --from=builder /app/target/release/cms-ai-service /usr/local/bin/cms-ai-service
 COPY connectors ./connectors
+COPY static ./static
 
 USER appuser
 EXPOSE 8080
 
 ENV BIND_ADDR=0.0.0.0:8080 \
     CONNECTORS_PATH=/app/connectors \
+    STATIC_DIR=/app/static \
     RUST_LOG=info,cms_ai_service=debug
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

@@ -36,6 +36,9 @@ pub struct Config {
     pub jwt_secret: String,
 
     pub connectors_path: String,
+
+    pub dev_tools_enabled: bool,
+    pub static_dir: String,
 }
 
 fn req(key: &str) -> Result<String, ConfigError> {
@@ -98,6 +101,9 @@ impl Config {
             jwt_secret: req("JWT_SECRET")?,
 
             connectors_path: opt("CONNECTORS_PATH", "connectors".to_string())?,
+
+            dev_tools_enabled: opt("DEV_TOOLS_ENABLED", false)?,
+            static_dir: opt("STATIC_DIR", "static".to_string())?,
         })
     }
 }

@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CMS AI - Uji Coba</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; font-family: system-ui, -apple-system, sans-serif;
+    background: #f4f4f5; color: #18181b; display: flex; flex-direction: column;
+    height: 100vh; max-width: 720px; margin-inline: auto;
+  }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  .sub { font-size: 12px; color: #71717a; margin: 0 0 12px; }
+
+  #status {
+    padding: 10px 14px; border-radius: 10px; font-size: 14px; font-weight: 600;
+    margin-bottom: 10px; transition: background .15s, color .15s;
+    background: #e4e4e7; color: #3f3f46;
+  }
+  #status[data-state="listening"]   { background: #dcfce7; color: #166534; }
+  #status[data-state="wake"]        { background: #fef9c3; color: #854d0e; }
+  #status[data-state="thinking"]    { background: #dbeafe; color: #1e40af; }
+  #status[data-state="speaking"]    { background: #ede9fe; color: #5b21b6; }
+  #status[data-state="error"]       { background: #fee2e2; color: #991b1b; }
+  #status[data-state="off"]         { background: #e4e4e7; color: #52525b; }
+
+  #transcript {
+    font-size: 12px; color: #52525b; min-height: 16px; margin-bottom: 10px;
+    font-style: italic; word-break: break-word;
+  }
+
+  #log {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    padding: 4px 2px 12px;
+  }
+  .msg { padding: 8px 12px; border-radius: 10px; max-width: 85%; font-size: 14px;
+    line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { background: #18181b; color: #fff; align-self: flex-end; }
+  .msg.bot  { background: #fff; border: 1px solid #e4e4e7; align-self: flex-start; }
+  .msg.sys  { background: transparent; color: #a1a1aa; font-size: 12px;
+    align-self: center; font-style: italic; }
+  .msg.err  { background: #fee2e2; color: #991b1b; align-self: flex-start;
+    border: 1px solid #fecaca; }
+  .pill { display: inline-block; font-size: 11px; background: #f4f4f5;
+    border-radius: 999px; padding: 2px 8px; margin-top: 4px; color: #71717a; }
+
+  form { display: flex; gap: 8px; margin-top: 8px; }
+  input[type=text] {
+    flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #d4d4d8;
+    font-size: 14px;
+  }
+  button {
+    padding: 10px 14px; border-radius: 8px; border: none; font-size: 14px;
+    font-weight: 600; cursor: pointer;
+  }
+  #sendBtn { background: #18181b; color: #fff; }
+  #voiceToggle { background: #e4e4e7; color: #18181b; }
+  #voiceToggle[aria-pressed="true"] { background: #166534; color: #fff; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+
+  #setup { font-size: 12px; color: #71717a; margin-bottom: 10px;
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #setup input { font-size: 12px; padding: 4px 6px; border-radius: 6px;
+    border: 1px solid #d4d4d8; width: 90px; }
+</style>
+</head>
+<body>
+
+<h1>CMS AI &mdash; halaman uji coba</h1>
+<p class="sub">Ketik, atau ucapkan <strong>&ldquo;Halo Sarah&rdquo;</strong> lalu lanjutkan dengan perintah Anda.</p>
+
+<div id="setup">
+  <span>user id: <input id="userId" type="text" value="tester"></span>
+  <button id="voiceToggle" type="button" aria-pressed="true">🎙️ Wake word: ON</button>
+</div>
+
+<div id="status" data-state="off">Memuat&hellip;</div>
+<div id="transcript"></div>
+
+<div id="log"></div>
+
+<form id="chatForm">
+  <input id="textInput" type="text" placeholder="Ketik pesan, atau tunggu wake word&hellip;" autocomplete="off">
+  <button id="sendBtn" type="submit">Kirim</button>
+</form>
+
+<script>
+(() => {
+  'use strict';
+
+  const WAKE_PHRASE = 'halo sarah';
+  const COMMAND_WINDOW_MS = 8000;   // waktu tunggu perintah setelah wake word
+  const FOLLOW_UP_WINDOW_MS = 12000; // waktu lanjut ngobrol tanpa wake word setelah bot menjawab
+  const RESTART_DELAY_MS = 300;     // jeda sebelum me-restart recognition
+
+  const el = {
+    status: document.getElementById('status'),
+    transcript: document.getElementById('transcript'),
+    log: document.getElementById('log'),
+    form: document.getElementById('chatForm'),
+    input: document.getElementById('textInput'),
+    sendBtn: document.getElementById('sendBtn'),
+    voiceToggle: document.getElementById('voiceToggle'),
+    userId: document.getElementById('userId'),
+  };
+
+  let token = null;
+  let conversationId = null;
+  let voiceEnabled = true;
+  let busy = false; // true selama request /ai/chat berjalan (termasuk TTS jawabannya)
+
+  // ---------- UI helpers ----------
+
+  function setStatus(state, text) {
+    el.status.dataset.state = state;
+    el.status.textContent = text;
+  }
+
+  function addMsg(role, text) {
+    const div = document.createElement('div');
+    div.className = 'msg ' + role;
+    div.textContent = text;
+    el.log.appendChild(div);
+    el.log.scrollTop = el.log.scrollHeight;
+    return div;
+  }
+
+  function addPill(container, text) {
+    const span = document.createElement('span');
+    span.className = 'pill';
+    span.textContent = text;
+    container.appendChild(document.createElement('br'));
+    container.appendChild(span);
+  }
+
+  // ---------- Token (dev only) ----------
+
+  async function ensureToken() {
+    const res = await fetch('/ai/dev-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: el.userId.value.trim() || 'tester', tools: [] }),
+    });
+    if (!res.ok) {
+      throw new Error('gagal mengambil token dev (' + res.status + ')');
+    }
+    const data = await res.json();
+    token = data.token;
+  }
+
+  // ---------- Kirim pesan ke /ai/chat, baca SSE ----------
+
+  async function sendMessage(text) {
+    if (!text.trim() || busy) return;
+    busy = true;
+    el.sendBtn.disabled = true;
+    setStatus('thinking', 'Sarah sedang berpikir…');
+    addMsg('user', text);
+
+    if (!token) {
+      try { await ensureToken(); }
+      catch (e) {
+        addMsg('err', 'Tidak bisa mengambil token: ' + e.message);
+        busy = false; el.sendBtn.disabled = false;
+        setStatus('error', 'Gagal terhubung');
+        return;
+      }
+    }
+
+    let botDiv = null;
+    let fullAnswer = '';
+
+    try {
+      const res = await fetch('/ai/chat', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          message: text,
+          conversation_id: conversationId || undefined,
+        }),
+      });
+
+      if (res.status === 401) {
+        // Token kedaluwarsa atau ditolak: minta ulang sekali lalu coba lagi.
+        token = null;
+        throw new Error('sesi berakhir, coba kirim lagi');
+      }
+      if (!res.ok) {
+        throw new Error('server membalas ' + res.status);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+
+        let sep;
+        while ((sep = buf.indexOf('\n\n')) !== -1) {
+          const rawEvent = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          handleSseEvent(rawEvent);
+        }
+      }
+
+      function handleSseEvent(raw) {
+        let eventName = 'message';
+        let dataLine = null;
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event: ')) eventName = line.slice(7).trim();
+          else if (line.startsWith('data: ')) dataLine = line.slice(6);
+        }
+        if (dataLine === null) return;
+        let data;
+        try { data = JSON.parse(dataLine); } catch { return; }
+
+        switch (eventName) {
+          case 'session':
+            conversationId = data.conversation_id;
+            break;
+          case 'queued':
+            setStatus('thinking', 'Mengantre, posisi ' + data.position + '…');
+            break;
+          case 'delta':
+            if (!botDiv) botDiv = addMsg('bot', '');
+            fullAnswer += data.text;
+            botDiv.textContent = fullAnswer;
+            el.log.scrollTop = el.log.scrollHeight;
+            break;
+          case 'tool_start':
+            setStatus('thinking', 'Mengambil data (' + data.name + ')…');
+            break;
+          case 'tool_end':
+            if (botDiv) addPill(botDiv, data.name + ': ' + data.status);
+            break;
+          case 'done':
+            break;
+          case 'error':
+            addMsg('err', data.message || 'Terjadi kesalahan.');
+            fullAnswer = fullAnswer || data.message || 'Terjadi kesalahan.';
+            break;
+        }
+      }
+    } catch (e) {
+      addMsg('err', 'Gagal menghubungi server: ' + e.message);
+      fullAnswer = fullAnswer || 'Maaf, terjadi gangguan koneksi.';
+    }
+
+    busy = false;
+    el.sendBtn.disabled = false;
+
+    if (fullAnswer) {
+      await speak(fullAnswer);
+    } else {
+      setStatus('listening', wakeStatusIdleText());
+    }
+  }
+
+  el.form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = el.input.value;
+    el.input.value = '';
+    sendMessage(text);
+  });
+
+  // ---------- Text-to-speech ----------
+  //
+  // Suara diatur sepenuhnya oleh browser (window.speechSynthesis), bukan
+  // server. Dipaksa pakai suara "Google Bahasa Indonesia" (jalan online,
+  // lebih natural daripada suara offline bawaan OS). Suara ini hanya
+  // tersedia di Chrome/Edge dengan koneksi internet.
+
+  const PREFERRED_VOICE_NAME = 'Google Bahasa Indonesia';
+  let cachedVoice = null;
+  let voiceWarned = false;
+
+  function findPreferredVoice() {
+    if (cachedVoice) return cachedVoice;
+    const voices = window.speechSynthesis.getVoices();
+    cachedVoice = voices.find((v) => v.name === PREFERRED_VOICE_NAME) || null;
+    if (!cachedVoice && voices.length > 0 && !voiceWarned) {
+      voiceWarned = true;
+      console.warn(
+        '"' + PREFERRED_VOICE_NAME + '" tidak ditemukan di browser ini. ' +
+        'Pakai Chrome dengan koneksi internet agar suara ini muncul. ' +
+        'Sementara ini jatuh ke suara id-ID default browser.'
+      );
+    }
+    return cachedVoice;
+  }
+
+  // getVoices() sering kosong di panggilan pertama; daftar baru terisi
+  // setelah event ini, bisa beberapa saat setelah halaman dimuat.
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.onvoiceschanged = () => { cachedVoice = null; findPreferredVoice(); };
+    findPreferredVoice();
+  }
+
+  function speak(text) {
+    return new Promise((resolve) => {
+      if (!('speechSynthesis' in window) || !text) { resolve(); return; }
+
+      setStatus('speaking', 'Sarah menjawab…');
+      // Mic dimatikan sementara saat bot bicara, supaya bot tidak mendengar
+      // suaranya sendiri lalu memicu wake word berulang.
+      pauseRecognitionForSpeech();
+
+      const utter = new SpeechSynthesisUtterance(text);
+      const voice = findPreferredVoice();
+      if (voice) {
+        utter.voice = voice;
+        utter.lang = voice.lang;
+      } else {
+        utter.lang = 'id-ID'; // browser memilih suara terdekat sendiri
+      }
+      utter.onend = utter.onerror = () => {
+        resumeRecognitionAfterSpeech();
+        resolve();
+      };
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utter);
+    });
+  }
+
+  // ---------- Wake word via Web Speech API ----------
+  //
+  // Catatan: SpeechRecognition butuh secure context (https atau localhost) dan
+  // hanya didukung baik oleh Chrome/Edge. Audio diproses di server Google,
+  // bukan on-device -- cukup untuk uji coba, jangan untuk data sensitif.
+
+  const SpeechRecognitionImpl = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null;
+  let recognitionActive = false;   // true kalau kita MEMANG ingin recognition jalan
+  let pausedForSpeech = false;     // true saat sengaja dimatikan karena TTS
+  let awaitingCommand = false;
+  let commandTimer = null;
+  let restartTimer = null;
+  let inFollowUp = false;    // jendela lanjutan: boleh bicara langsung tanpa wake word
+  let followUpTimer = null;
+
+  function wakeStatusIdleText() {
+    return voiceEnabled
+      ? 'Mendengarkan… ucapkan "Halo Sarah"'
+      : 'Wake word nonaktif. Ketik pesan di bawah.';
+  }
+
+  function normalize(s) {
+    return s.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function setupRecognition() {
+    if (!SpeechRecognitionImpl) {
+      setStatus('off', 'Browser ini tidak mendukung pengenalan suara. Pakai Chrome, atau ketik saja.');
+      el.voiceToggle.disabled = true;
+      return;
+    }
+
+    recognition = new SpeechRecognitionImpl();
+    recognition.lang = 'id-ID';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event) => {
+      let interim = '';
+      let finalText = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const t = event.results[i][0].transcript;
+        if (event.results[i].isFinal) finalText += t;
+        else interim += t;
+      }
+      el.transcript.textContent = (finalText + ' ' + interim).trim();
+
+      // Jendela "perintah setelah wake word" dan jendela "lanjut ngobrol
+      // setelah bot menjawab" sama-sama berarti: ucapan final berikutnya
+      // dianggap perintah langsung, tanpa perlu wake word lagi.
+      if (awaitingCommand || inFollowUp) {
+        if (finalText.trim()) {
+          clearTimeout(commandTimer);
+          clearTimeout(followUpTimer);
+          awaitingCommand = false;
+          inFollowUp = false;
+          triggerCommand(finalText.trim());
+        } else if (interim.trim()) {
+          // Masih bicara: perpanjang jendela supaya tidak terpotong tanggung.
+          if (awaitingCommand) {
+            clearTimeout(commandTimer);
+            commandTimer = setTimeout(expireAwaitingCommand, COMMAND_WINDOW_MS);
+          } else {
+            clearTimeout(followUpTimer);
+            followUpTimer = setTimeout(expireFollowUp, FOLLOW_UP_WINDOW_MS);
+          }
+        }
+        return;
+      }
+
+      const norm = normalize(finalText || interim);
+      const idx = norm.indexOf(WAKE_PHRASE);
+      if (idx !== -1) {
+        const after = norm.slice(idx + WAKE_PHRASE.length).trim();
+        if (after.length > 3) {
+          // Wake word dan perintah diucapkan dalam satu napas.
+          triggerCommand(after);
+        } else {
+          enterAwaitingCommand();
+        }
+      }
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setStatus('error', 'Izin mikrofon ditolak. Aktifkan lewat pengaturan browser lalu muat ulang halaman.');
+        recognitionActive = false;
+        return;
+      }
+      if (event.error === 'no-speech' || event.error === 'aborted') {
+        return; // normal, akan di-restart lewat onend
+      }
+      console.warn('speech recognition error:', event.error);
+    };
+
+    recognition.onend = () => {
+      if (recognitionActive && !pausedForSpeech) {
+        // Chrome menghentikan recognition sendiri setelah hening. Restart
+        // dengan jeda kecil supaya tidak membanjiri browser dengan retry.
+        clearTimeout(restartTimer);
+        restartTimer = setTimeout(() => {
+          try { recognition.start(); } catch { /* sudah jalan, abaikan */ }
+        }, RESTART_DELAY_MS);
+      }
+    };
+  }
+
+  function enterAwaitingCommand() {
+    awaitingCommand = true;
+    inFollowUp = false;
+    el.transcript.textContent = '';
+    setStatus('wake', 'Wake word terdengar! Silakan ucapkan perintah…');
+    clearTimeout(commandTimer);
+    commandTimer = setTimeout(expireAwaitingCommand, COMMAND_WINDOW_MS);
+  }
+
+  function expireAwaitingCommand() {
+    if (awaitingCommand) {
+      awaitingCommand = false;
+      setStatus('listening', wakeStatusIdleText());
+    }
+  }
+
+  // Dipanggil setelah bot selesai menjawab: selama jendela ini, ucapan
+  // berikutnya langsung dianggap perintah baru tanpa perlu "Halo Sarah" lagi.
+  function enterFollowUp() {
+    inFollowUp = true;
+    el.transcript.textContent = '';
+    setStatus('listening', 'Lanjutkan saja, tidak perlu ucapkan "Halo Sarah" lagi…');
+    clearTimeout(followUpTimer);
+    followUpTimer = setTimeout(expireFollowUp, FOLLOW_UP_WINDOW_MS);
+  }
+
+  function expireFollowUp() {
+    if (inFollowUp) {
+      inFollowUp = false;
+      setStatus('listening', wakeStatusIdleText());
+    }
+  }
+
+  function triggerCommand(text) {
+    awaitingCommand = false;
+    inFollowUp = false;
+    el.transcript.textContent = '';
+    sendMessage(text);
+  }
+
+  function pauseRecognitionForSpeech() {
+    if (!recognition) return;
+    pausedForSpeech = true;
+    try { recognition.stop(); } catch { /* noop */ }
+  }
+
+  function resumeRecognitionAfterSpeech() {
+    pausedForSpeech = false;
+    if (recognitionActive) {
+      // Bot baru selesai bicara: buka jendela lanjut ngobrol dulu, baru
+      // kembali wajib wake word kalau jendelanya habis tanpa respons.
+      enterFollowUp();
+      try { recognition.start(); } catch { /* onend akan menangani restart */ }
+    }
+  }
+
+  function startVoice() {
+    if (!recognition) return;
+    recognitionActive = true;
+    setStatus('listening', wakeStatusIdleText());
+    try { recognition.start(); } catch { /* mungkin sudah jalan */ }
+  }
+
+  function stopVoice() {
+    recognitionActive = false;
+    awaitingCommand = false;
+    inFollowUp = false;
+    clearTimeout(commandTimer);
+    clearTimeout(followUpTimer);
+    clearTimeout(restartTimer);
+    if (recognition) { try { recognition.stop(); } catch { /* noop */ } }
+    setStatus('off', wakeStatusIdleText());
+  }
+
+  el.voiceToggle.addEventListener('click', () => {
+    voiceEnabled = !voiceEnabled;
+    el.voiceToggle.setAttribute('aria-pressed', String(voiceEnabled));
+    el.voiceToggle.textContent = voiceEnabled ? '🎙️ Wake word: ON' : '🎙️ Wake word: OFF';
+    if (voiceEnabled) startVoice(); else stopVoice();
+  });
+
+  // ---------- Mulai ----------
+
+  addMsg('sys', 'Halaman siap. Wake word: "Halo Sarah".');
+  setupRecognition();
+  ensureToken()
+    .then(() => startVoice())
+    .catch((e) => {
+      addMsg('err', 'Gagal menyiapkan token awal: ' + e.message +
+        ' (service mungkin belum jalan, atau DEV_TOOLS_ENABLED bukan true)');
+      setStatus('error', 'Gagal terhubung ke service');
+    });
+})();
+</script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 use axum::http::HeaderMap;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -45,4 +45,24 @@ pub fn verify(headers: &HeaderMap, secret: &str) -> Result<UserContext, AppError
         user_id: data.claims.sub,
         allowed_tools: data.claims.tools,
     })
+}
+
+pub fn mint(
+    user_id: &str,
+    tools: Vec<String>,
+    secret: &str,
+    ttl_secs: usize,
+) -> Result<String, AppError> {
+    let exp = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .as_secs() as usize)
+        + ttl_secs;
+
+    let claims = Claims { sub: user_id.to_string(), exp, tools };
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| AppError::Internal(format!("JWT_SECRET tidak bisa dipakai: {e}")))?;
+
+    encode(&Header::new(Algorithm::HS256), &claims, &key)
+        .map_err(|e| AppError::Internal(format!("gagal menerbitkan token: {e}")))
 }

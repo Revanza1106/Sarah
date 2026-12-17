@@ -1,0 +1,42 @@
+connectors:
+  - name: cms_core
+    base_path: /internal/ai/tools
+    tools:
+      - name: list_devices
+        description: Daftar device atau TV. Bisa difilter berdasarkan status.
+        endpoint: /list_devices
+        method: POST
+        parameters:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [online, offline]
+            q:
+              type: string
+              maxLength: 100
+
+      - name: get_device
+        description: Detail satu device berdasarkan ID.
+        endpoint: /get_device
+        method: POST
+        parameters:
+          type: object
+          required: [id]
+          properties:
+            id:
+              type: string
+              pattern: "^[A-Za-z0-9_-]{1,36}$"
+
+      - name: restart_device
+        description: Memulai ulang satu device. Perlu konfirmasi pengguna.
+        endpoint: /restart_device
+        method: POST
+        confirm: true
+        parameters:
+          type: object
+          required: [id]
+          properties:
+            id:
+              type: string
+              pattern: "^[A-Za-z0-9_-]{1,36}$"

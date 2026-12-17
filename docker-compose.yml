@@ -1,0 +1,17 @@
+services:
+  ai-service:
+    build:
+      context: ./ai-service
+    image: cms-ai-service:dev
+    container_name: cms-ai-service
+    restart: unless-stopped
+    ports:
+      - "8086:8080"
+    env_file:
+      - ./ai-service/.env
+    volumes:
+      - ./ai-service/connectors:/app/connectors:ro
+    mem_limit: 512m
+    cpus: 1.0
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

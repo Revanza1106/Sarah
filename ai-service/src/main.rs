@@ -6,6 +6,7 @@ mod llm;
 mod queue;
 mod store;
 mod tools;
+mod voice;
 
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use crate::http::AppState;
 use crate::llm::LlmClient;
 use crate::queue::Admission;
 use crate::store::InMemoryStore;
+use crate::voice::VoiceStore;
 use crate::tools::{Registry, ToolExecutor};
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system_id.txt");
@@ -67,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admission,
         store: Arc::new(InMemoryStore::new()),
         system_prompt: Arc::new(SYSTEM_PROMPT.to_string()),
+        voice: Arc::new(VoiceStore::new(Some(cfg.voice_profiles_path.clone().into()))),
     };
 
     let app = http::router(state)

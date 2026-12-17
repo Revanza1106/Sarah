@@ -65,17 +65,51 @@
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   #setup input { font-size: 12px; padding: 4px 6px; border-radius: 6px;
     border: 1px solid #d4d4d8; width: 90px; }
+
+  #enrollBox { font-size: 12px; color: #52525b; margin-bottom: 10px; }
+  #enrollBox summary { cursor: pointer; font-weight: 600; }
+  #enrollPanel { padding: 10px 0 2px; display: flex; flex-direction: column; gap: 8px; }
+  #enrollSentence { font-size: 14px; font-weight: 600; color: #18181b; background: #fff;
+    border: 1px solid #e4e4e7; border-radius: 8px; padding: 8px 10px; }
+  #enrollProgress { font-size: 12px; color: #71717a; }
+  #profileList { list-style: none; padding: 0; margin: 4px 0 0;
+    display: flex; flex-direction: column; gap: 4px; }
+  #profileList li { display: flex; justify-content: space-between; align-items: center;
+    background: #fff; border: 1px solid #e4e4e7; border-radius: 6px; padding: 4px 8px; }
+  #profileList button { font-size: 11px; padding: 2px 6px; background: #fee2e2; color: #991b1b; }
 </style>
 </head>
 <body>
 
 <h1>CMS AI &mdash; halaman uji coba</h1>
-<p class="sub">Ketik, atau ucapkan <strong>&ldquo;Halo Sarah&rdquo;</strong> lalu lanjutkan dengan perintah Anda.</p>
+<p class="sub">Ketik, atau ucapkan <strong>&ldquo;Halo Sarah&rdquo;</strong> lalu lanjutkan dengan perintah Anda.
+Sarah hanya melayani perintah SUARA dari suara yang sudah didaftarkan di bawah &mdash; mengetik tetap selalu terbuka untuk siapa saja.</p>
 
 <div id="setup">
   <span>user id: <input id="userId" type="text" value="tester"></span>
   <button id="voiceToggle" type="button" aria-pressed="true">🎙️ Wake word: ON</button>
 </div>
+
+<details id="enrollBox">
+  <summary>🪪 Daftar suara (dev-only, opsional)</summary>
+  <div id="enrollPanel">
+    <p class="sub" style="margin:0;">
+      Memakai nilai kolom &ldquo;user id&rdquo; di atas sebagai nama pengenal suara Anda.
+      Baca tiap kalimat dengan suara wajar saat sedang direkam. Pengenalan suara ini
+      personalisasi saja, bukan keamanan &mdash; bisa dibobol rekaman, jangan dipakai
+      untuk membatasi akses data sungguhan.
+    </p>
+    <p id="enrollSentence"></p>
+    <div>
+      <button id="enrollRecordBtn" type="button">🔴 Rekam 5 detik</button>
+      <span id="enrollProgress"></span>
+    </div>
+    <div>
+      <strong style="font-size:12px;">Suara terdaftar:</strong>
+      <ul id="profileList"></ul>
+    </div>
+  </div>
+</details>
 
 <div id="status" data-state="off">Memuat&hellip;</div>
 <div id="transcript"></div>
@@ -105,6 +139,10 @@
     sendBtn: document.getElementById('sendBtn'),
     voiceToggle: document.getElementById('voiceToggle'),
     userId: document.getElementById('userId'),
+    enrollSentence: document.getElementById('enrollSentence'),
+    enrollRecordBtn: document.getElementById('enrollRecordBtn'),
+    enrollProgress: document.getElementById('enrollProgress'),
+    profileList: document.getElementById('profileList'),
   };
 
   let token = null;
@@ -151,9 +189,295 @@
     token = data.token;
   }
 
+  // ---------- Pengenalan suara (dev-only) ----------
+  //
+  // Ini personalisasi ("Sarah tahu Anda Revan"), BUKAN keamanan: embedding
+  // suara dari mic bisa dibobol rekaman yang diputar ulang. Otorisasi
+  // sungguhan tetap lewat token chat + Laravel seperti biasa, tidak pernah
+  // lewat jalur ini.
+  //
+  // Model berjalan di browser (ONNX via transformers.js), bukan di server:
+  // audio tidak pernah meninggalkan mesin tester, dan VM service tidak
+  // kebagian beban inference sama sekali.
+  //
+  // Web Speech API hanya memberi teks, bukan audio -- jadi jalur audio untuk
+  // identifikasi berjalan TERPISAH lewat getUserMedia + MediaRecorder,
+  // merekam terus-menerus selagi mendengarkan. Saat sebuah perintah
+  // terdeteksi, rekaman di-flush dan beberapa detik terakhirnya dipakai
+  // sebagai sampel suara (detail: lihat "Rekaman kontinu" di bawah). Ini
+  // tetap perkiraan, bukan sinkronisasi presisi -- Web Speech API tidak
+  // memberi timestamp kata per kata.
+
+  const VOICE_MODEL_ID = 'D4ve-R/wavlm-base-plus-sv'; // WavLM-base-plus-sv, CC-BY-SA 3.0
+
+  let transformersModule = null;
+  let voiceProcessor = null;
+  let voiceModel = null;
+  let voiceModelLoading = null;
+
+  async function getTransformers() {
+    if (!transformersModule) {
+      transformersModule = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2');
+    }
+    return transformersModule;
+  }
+
+  function loadVoiceModel(onProgress) {
+    if (voiceModel) return Promise.resolve();
+    if (voiceModelLoading) return voiceModelLoading;
+
+    voiceModelLoading = (async () => {
+      const { AutoProcessor, AutoModel } = await getTransformers();
+      const progress_callback = onProgress
+        ? (data) => {
+            if (data && typeof data.progress === 'number') {
+              onProgress(Math.round(data.progress));
+            }
+          }
+        : undefined;
+      voiceProcessor = await AutoProcessor.from_pretrained(VOICE_MODEL_ID, { progress_callback });
+      voiceModel = await AutoModel.from_pretrained(VOICE_MODEL_ID, { quantized: true, progress_callback });
+    })();
+    return voiceModelLoading;
+  }
+
+  /** Blob audio (hasil MediaRecorder) -> Float32Array mono 16kHz. */
+  async function blobToFloat32At16k(blob) {
+    const arrayBuffer = await blob.arrayBuffer();
+    const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
+    let decoded;
+    try {
+      decoded = await tempCtx.decodeAudioData(arrayBuffer);
+    } finally {
+      tempCtx.close();
+    }
+    if (decoded.sampleRate === 16000 && decoded.numberOfChannels === 1) {
+      return decoded.getChannelData(0).slice();
+    }
+    const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * 16000), 16000);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    return rendered.getChannelData(0).slice();
+  }
+
+  /** Float32Array 16kHz mono -> embedding 512 dimensi (array biasa). */
+  async function embedAudio(samples16k, onProgress) {
+    await loadVoiceModel(onProgress);
+    const inputs = await voiceProcessor(samples16k);
+    const output = await voiceModel(inputs);
+    return Array.from(output.embeddings.data);
+  }
+
+  /** Merekam dari `stream` selama `seconds` detik, mengembalikan satu Blob utuh. */
+  function recordSeconds(stream, seconds) {
+    return new Promise((resolve, reject) => {
+      let recorder;
+      try { recorder = new MediaRecorder(stream); }
+      catch (e) { reject(e); return; }
+      const chunks = [];
+      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+      recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder error'));
+      recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
+      recorder.start();
+      setTimeout(() => { try { recorder.stop(); } catch { /* sudah berhenti */ } }, seconds * 1000);
+    });
+  }
+
+  // ---- Rekaman kontinu untuk identifikasi live ----
+  //
+  // Versi awal memakai segmen 4 detik yang terpisah-pisah (start/stop
+  // berulang). Masalahnya: kalau ucapan jatuh di SEKITAR batas segmen,
+  // "segmen terakhir yang selesai" bisa berisi jeda sunyi sebelum bicara,
+  // sementara ucapan sesungguhnya baru masuk ke segmen berikutnya yang
+  // belum selesai direkam saat command terdeteksi -- embedding jadi dari
+  // audio nyaris kosong, cocok dengan siapa pun (atau tidak cocok siapa pun).
+  //
+  // Perbaikannya: SATU recorder berjalan terus-menerus, dan `requestData()`
+  // dipanggil tepat saat command terdeteksi -- ini memaksa recorder
+  // menyerahkan SELURUH audio sejak dia mulai, sampai saat ini juga, tanpa
+  // berhenti merekam. Menggabungkan SEMUA chunk sejak awal (bukan cuma
+  // chunk terakhir) menghasilkan file utuh yang valid untuk didekode, dan
+  // dari situ kita ambil beberapa detik TERAKHIR -- jadi selalu "sampai
+  // detik ini", bukan "sampai kapan pun segmen itu kebetulan berakhir".
+  //
+  // Recorder di-reset tiap beberapa menit supaya jumlah chunk yang didekode
+  // tidak tumbuh tanpa batas selama sesi demo yang panjang.
+
+  const TAIL_SECONDS = 6;              // ambil berapa detik terakhir saat verifikasi
+  const RECORDER_RESET_MS = 90_000;    // reset recorder tiap 90 detik
+
+  let micStream = null;
+  let continuousRecorder = null;
+  let continuousChunks = [];
+  let continuousActive = false;
+  let continuousResetTimer = null;
+
+  async function ensureMicStream() {
+    if (!micStream) {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    return micStream;
+  }
+
+  function startContinuousRecording() {
+    if (continuousActive || !micStream) return;
+    continuousActive = true;
+    beginNewRecorderEra();
+  }
+
+  function stopContinuousRecording() {
+    continuousActive = false;
+    clearTimeout(continuousResetTimer);
+    if (continuousRecorder && continuousRecorder.state !== 'inactive') {
+      try { continuousRecorder.stop(); } catch { /* noop */ }
+    }
+  }
+
+  function beginNewRecorderEra() {
+    if (!continuousActive || !micStream) return;
+    let recorder;
+    try { recorder = new MediaRecorder(micStream); }
+    catch (e) { console.warn('recorder kontinu gagal dibuat:', e); return; }
+
+    continuousChunks = [];
+    continuousRecorder = recorder;
+    recorder.ondataavailable = (e) => { if (e.data.size > 0) continuousChunks.push(e.data); };
+    recorder.onstop = () => { if (continuousActive) beginNewRecorderEra(); };
+    recorder.start(250); // dataavailable tiap 250ms, dipicu juga oleh requestData() di bawah
+
+    clearTimeout(continuousResetTimer);
+    continuousResetTimer = setTimeout(() => {
+      if (continuousActive) { try { recorder.stop(); } catch { /* noop */ } }
+    }, RECORDER_RESET_MS);
+  }
+
+  /** Flush recorder yang sedang jalan, kembalikan Blob utuh sejak era ini mulai. */
+  function flushContinuousRecording() {
+    return new Promise((resolve) => {
+      if (!continuousRecorder || continuousRecorder.state !== 'recording') {
+        resolve(null);
+        return;
+      }
+      const onData = () => {
+        continuousRecorder.removeEventListener('dataavailable', onData);
+        resolve(new Blob(continuousChunks, { type: continuousRecorder.mimeType || 'audio/webm' }));
+      };
+      continuousRecorder.addEventListener('dataavailable', onData, { once: true });
+      continuousRecorder.requestData();
+    });
+  }
+
+  /** Beberapa detik terakhir dari rekaman kontinu, sebagai Float32Array 16kHz. */
+  async function captureRecentAudio() {
+    const blob = await flushContinuousRecording();
+    if (!blob || blob.size === 0) return null;
+    const samples = await blobToFloat32At16k(blob);
+    const tailLen = TAIL_SECONDS * 16000;
+    return samples.length > tailLen ? samples.slice(-tailLen) : samples;
+  }
+
+  // ---- Pendaftaran suara ----
+
+  const ENROLL_SENTENCES = [
+    'Halo, ini suara saya untuk didaftarkan ke sistem.',
+    'Hari ini cuacanya cukup cerah di luar sana.',
+    'Tolong tampilkan daftar perangkat yang sedang aktif.',
+    'Terima kasih sudah membantu saya hari ini.',
+  ];
+
+  let enrollIndex = 0;
+  let enrollEmbeddings = [];
+  let enrollStream = null;
+
+  function updateEnrollUI() {
+    if (enrollIndex >= ENROLL_SENTENCES.length) {
+      el.enrollSentence.textContent = 'Semua kalimat selesai direkam.';
+      return;
+    }
+    el.enrollSentence.textContent = ENROLL_SENTENCES[enrollIndex];
+    el.enrollProgress.textContent = 'Kalimat ' + (enrollIndex + 1) + ' dari ' + ENROLL_SENTENCES.length;
+  }
+
+  async function loadProfiles() {
+    try {
+      const res = await fetch('/ai/voice/profiles');
+      if (!res.ok) return;
+      const data = await res.json();
+      el.profileList.innerHTML = '';
+      for (const p of data.profiles) {
+        const li = document.createElement('li');
+        const span = document.createElement('span');
+        span.textContent = p.name + ' (' + p.sample_count + ' sampel)';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.textContent = 'Hapus';
+        delBtn.addEventListener('click', async () => {
+          delBtn.disabled = true;
+          await fetch('/ai/voice/profiles/' + encodeURIComponent(p.user_id), { method: 'DELETE' });
+          loadProfiles();
+        });
+        li.appendChild(span);
+        li.appendChild(delBtn);
+        el.profileList.appendChild(li);
+      }
+    } catch (e) {
+      console.warn('gagal memuat daftar profil suara:', e);
+    }
+  }
+
+  el.enrollRecordBtn.addEventListener('click', async () => {
+    el.enrollRecordBtn.disabled = true;
+    el.enrollProgress.textContent = 'Merekam…';
+    try {
+      if (!enrollStream) enrollStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const blob = await recordSeconds(enrollStream, 5);
+
+      el.enrollProgress.textContent = 'Memproses…';
+      const samples = await blobToFloat32At16k(blob);
+      const embedding = await embedAudio(samples, (pct) => {
+        el.enrollProgress.textContent = 'Memuat model suara (sekali saja)… ' + pct + '%';
+      });
+      enrollEmbeddings.push(embedding);
+      enrollIndex++;
+
+      if (enrollIndex >= ENROLL_SENTENCES.length) {
+        const userId = el.userId.value.trim() || 'tester';
+        el.enrollProgress.textContent = 'Mengirim ke server…';
+        const res = await fetch('/ai/voice/enroll', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: userId, name: userId, embeddings: enrollEmbeddings }),
+        });
+        if (res.ok) {
+          el.enrollSentence.textContent = 'Berhasil didaftarkan sebagai "' + userId + '".';
+          el.enrollProgress.textContent = '';
+          loadProfiles();
+        } else {
+          el.enrollProgress.textContent = 'Gagal mendaftarkan suara (HTTP ' + res.status + ').';
+        }
+        enrollIndex = 0;
+        enrollEmbeddings = [];
+        el.enrollRecordBtn.disabled = false;
+        return;
+      }
+
+      updateEnrollUI();
+    } catch (e) {
+      console.warn('gagal merekam/memproses suara:', e);
+      el.enrollProgress.textContent = 'Gagal: ' + e.message;
+    }
+    el.enrollRecordBtn.disabled = false;
+  });
+
+  updateEnrollUI();
+  loadProfiles();
+
   // ---------- Kirim pesan ke /ai/chat, baca SSE ----------
 
-  async function sendMessage(text) {
+  async function sendMessage(text, speakerEmbedding) {
     if (!text.trim() || busy) return;
     busy = true;
     el.sendBtn.disabled = true;
@@ -183,74 +507,91 @@
         body: JSON.stringify({
           message: text,
           conversation_id: conversationId || undefined,
+          speaker_embedding: speakerEmbedding || undefined,
         }),
       });
 
       if (res.status === 401) {
-        // Token kedaluwarsa atau ditolak: minta ulang sekali lalu coba lagi.
+        // Token kedaluwarsa atau ditolak: ini gangguan teknis sungguhan,
+        // bukan sesuatu yang "Sarah" bisa jawab -- tetap tampil sebagai error.
         token = null;
         throw new Error('sesi berakhir, coba kirim lagi');
       }
+
       if (!res.ok) {
-        throw new Error('server membalas ' + res.status);
-      }
+        // Server BERHASIL dihubungi dan menjawab dengan alasan yang sudah
+        // aman ditampilkan (mis. suara tidak dikenal, antrean penuh). Ini
+        // BUKAN gangguan koneksi -- perlakukan sebagai balasan Sarah yang
+        // wajar (tampil sebagai bubble bot, diucapkan lewat TTS juga),
+        // bukan error teknis berwarna merah.
+        let message = 'Maaf, permintaan Anda tidak bisa diproses.';
+        try {
+          const errBody = await res.json();
+          if (errBody && errBody.error && errBody.error.message) message = errBody.error.message;
+        } catch { /* body bukan JSON, pakai pesan default */ }
+        addMsg('bot', message);
+        fullAnswer = message;
+      } else {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-
-        let sep;
-        while ((sep = buf.indexOf('\n\n')) !== -1) {
-          const rawEvent = buf.slice(0, sep);
-          buf = buf.slice(sep + 2);
-          handleSseEvent(rawEvent);
+          let sep;
+          while ((sep = buf.indexOf('\n\n')) !== -1) {
+            const rawEvent = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            handleSseEvent(rawEvent);
+          }
         }
-      }
 
-      function handleSseEvent(raw) {
-        let eventName = 'message';
-        let dataLine = null;
-        for (const line of raw.split('\n')) {
-          if (line.startsWith('event: ')) eventName = line.slice(7).trim();
-          else if (line.startsWith('data: ')) dataLine = line.slice(6);
-        }
-        if (dataLine === null) return;
-        let data;
-        try { data = JSON.parse(dataLine); } catch { return; }
+        function handleSseEvent(raw) {
+          let eventName = 'message';
+          let dataLine = null;
+          for (const line of raw.split('\n')) {
+            if (line.startsWith('event: ')) eventName = line.slice(7).trim();
+            else if (line.startsWith('data: ')) dataLine = line.slice(6);
+          }
+          if (dataLine === null) return;
+          let data;
+          try { data = JSON.parse(dataLine); } catch { return; }
 
-        switch (eventName) {
-          case 'session':
-            conversationId = data.conversation_id;
-            break;
-          case 'queued':
-            setStatus('thinking', 'Mengantre, posisi ' + data.position + '…');
-            break;
-          case 'delta':
-            if (!botDiv) botDiv = addMsg('bot', '');
-            fullAnswer += data.text;
-            botDiv.textContent = fullAnswer;
-            el.log.scrollTop = el.log.scrollHeight;
-            break;
-          case 'tool_start':
-            setStatus('thinking', 'Mengambil data (' + data.name + ')…');
-            break;
-          case 'tool_end':
-            if (botDiv) addPill(botDiv, data.name + ': ' + data.status);
-            break;
-          case 'done':
-            break;
-          case 'error':
-            addMsg('err', data.message || 'Terjadi kesalahan.');
-            fullAnswer = fullAnswer || data.message || 'Terjadi kesalahan.';
-            break;
+          switch (eventName) {
+            case 'session':
+              conversationId = data.conversation_id;
+              break;
+            case 'queued':
+              setStatus('thinking', 'Mengantre, posisi ' + data.position + '…');
+              break;
+            case 'delta':
+              if (!botDiv) botDiv = addMsg('bot', '');
+              fullAnswer += data.text;
+              botDiv.textContent = fullAnswer;
+              el.log.scrollTop = el.log.scrollHeight;
+              break;
+            case 'tool_start':
+              setStatus('thinking', 'Mengambil data (' + data.name + ')…');
+              break;
+            case 'tool_end':
+              if (botDiv) addPill(botDiv, data.name + ': ' + data.status);
+              break;
+            case 'done':
+              break;
+            case 'error':
+              addMsg('err', data.message || 'Terjadi kesalahan.');
+              fullAnswer = fullAnswer || data.message || 'Terjadi kesalahan.';
+              break;
+          }
         }
       }
     } catch (e) {
+      // Ini gangguan koneksi sungguhan (fetch gagal total, server tak
+      // terjangkau) -- beda dari di atas, karena di sini respons memang
+      // tidak pernah diterima sama sekali.
       addMsg('err', 'Gagal menghubungi server: ' + e.message);
       fullAnswer = fullAnswer || 'Maaf, terjadi gangguan koneksi.';
     }
@@ -305,16 +646,37 @@
     findPreferredVoice();
   }
 
+  /**
+   * Buang markup markdown sebelum dibacakan -- "**bold**" terdengar sebagai
+   * "bintang bintang" kalau dikirim apa adanya ke speechSynthesis. Hanya
+   * memengaruhi apa yang DIUCAPKAN; bubble chat tetap menampilkan teks asli.
+   */
+  function stripMarkdownForSpeech(text) {
+    return text
+      .replace(/```[\s\S]*?```/g, '')             // blok kode, dilewati
+      .replace(/`([^`]+)`/g, '$1')                // `code`
+      .replace(/\*\*([^*]+)\*\*/g, '$1')          // **bold**
+      .replace(/__([^_]+)__/g, '$1')              // __bold__
+      .replace(/\*([^*]+)\*/g, '$1')              // *italic*
+      .replace(/(?<!\w)_([^_]+)_(?!\w)/g, '$1')   // _italic_
+      .replace(/^#{1,6}\s+/gm, '')                // # heading
+      .replace(/^\s*[-*+]\s+/gm, '')              // - bullet
+      .replace(/^\s*\d+\.\s+/gm, '')              // 1. list bernomor
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')    // [teks](url) -> teks
+      .trim();
+  }
+
   function speak(text) {
     return new Promise((resolve) => {
-      if (!('speechSynthesis' in window) || !text) { resolve(); return; }
+      const spoken = text ? stripMarkdownForSpeech(text) : text;
+      if (!('speechSynthesis' in window) || !spoken) { resolve(); return; }
 
       setStatus('speaking', 'Sarah menjawab…');
       // Mic dimatikan sementara saat bot bicara, supaya bot tidak mendengar
       // suaranya sendiri lalu memicu wake word berulang.
       pauseRecognitionForSpeech();
 
-      const utter = new SpeechSynthesisUtterance(text);
+      const utter = new SpeechSynthesisUtterance(spoken);
       const voice = findPreferredVoice();
       if (voice) {
         utter.voice = voice;
@@ -472,17 +834,41 @@
     }
   }
 
-  function triggerCommand(text) {
+  // Perintah SUARA wajib diverifikasi dulu lewat rekaman kontinu -- "Sarah
+  // hanya melayani suara terdaftar". Pesan TEKS (form) tidak lewat sini sama
+  // sekali, jadi tetap terbuka untuk siapa saja.
+  async function triggerCommand(text) {
     awaitingCommand = false;
     inFollowUp = false;
     el.transcript.textContent = '';
-    sendMessage(text);
+
+    setStatus('thinking', 'Memverifikasi suara…');
+    let embedding;
+    try {
+      const samples = await captureRecentAudio();
+      if (!samples) {
+        setStatus('error', 'Suara belum sempat terekam, coba ulangi sebentar lagi.');
+        await speak('Maaf, saya belum sempat merekam suara Anda. Coba ulangi.');
+        return;
+      }
+      embedding = await embedAudio(samples, (pct) => {
+        setStatus('thinking', 'Memuat model suara (sekali saja)… ' + pct + '%');
+      });
+    } catch (e) {
+      console.warn('gagal memproses suara untuk verifikasi:', e);
+      setStatus('error', 'Gagal memproses suara.');
+      await speak('Maaf, terjadi gangguan saat memproses suara Anda.');
+      return;
+    }
+
+    sendMessage(text, embedding);
   }
 
   function pauseRecognitionForSpeech() {
     if (!recognition) return;
     pausedForSpeech = true;
     try { recognition.stop(); } catch { /* noop */ }
+    stopContinuousRecording();
   }
 
   function resumeRecognitionAfterSpeech() {
@@ -492,14 +878,23 @@
       // kembali wajib wake word kalau jendelanya habis tanpa respons.
       enterFollowUp();
       try { recognition.start(); } catch { /* onend akan menangani restart */ }
+      startContinuousRecording();
     }
   }
 
-  function startVoice() {
+  async function startVoice() {
     if (!recognition) return;
+    try {
+      await ensureMicStream();
+    } catch (e) {
+      console.warn('izin mikrofon gagal:', e);
+      setStatus('error', 'Izin mikrofon ditolak atau tidak tersedia. Aktifkan lewat pengaturan browser.');
+      return;
+    }
     recognitionActive = true;
     setStatus('listening', wakeStatusIdleText());
     try { recognition.start(); } catch { /* mungkin sudah jalan */ }
+    startContinuousRecording();
   }
 
   function stopVoice() {
@@ -510,6 +905,7 @@
     clearTimeout(followUpTimer);
     clearTimeout(restartTimer);
     if (recognition) { try { recognition.stop(); } catch { /* noop */ } }
+    stopContinuousRecording();
     setStatus('off', wakeStatusIdleText());
   }
 

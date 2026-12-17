@@ -39,6 +39,8 @@ pub enum AppError {
     Integration(String),
     #[error("kesalahan internal: {0}")]
     Internal(String),
+    #[error("suara tidak dikenali")]
+    SpeakerUnknown,
 }
 
 impl AppError {
@@ -54,13 +56,14 @@ impl AppError {
             Self::LlmUnavailable => "llm_unavailable",
             Self::Integration(_) => "integration_error",
             Self::Internal(_) => "internal_error",
+            Self::SpeakerUnknown => "speaker_unknown",
         }
     }
 
     pub fn status(&self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::ToolForbidden(_) => StatusCode::FORBIDDEN,
+            Self::ToolForbidden(_) | Self::SpeakerUnknown => StatusCode::FORBIDDEN,
             Self::UnknownTool(_) | Self::InvalidArguments(_) => StatusCode::BAD_REQUEST,
             Self::TooManyStreams | Self::QueueFull => StatusCode::TOO_MANY_REQUESTS,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -81,6 +84,9 @@ impl AppError {
             Self::Timeout => "Permintaan terlalu lama. Coba ulangi.",
             Self::LlmUnavailable => "Layanan AI sedang tidak tersedia. Coba lagi sebentar.",
             Self::Integration(_) | Self::Internal(_) => "Terjadi kesalahan. Tim kami sudah dicatat.",
+            Self::SpeakerUnknown => {
+                "Maaf, saya belum mengenal suara ini. Silakan daftar dulu, atau ketik pesan Anda."
+            }
         }
     }
 }

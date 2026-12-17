@@ -39,6 +39,18 @@ pub struct Config {
 
     pub dev_tools_enabled: bool,
     pub static_dir: String,
+
+    /// Default awal 0.75 ternyata terlalu ketat: skor sungguhan dari suara
+    /// yang benar-benar cocok (lewat mic browser + kompresi webm/opus +
+    /// jendela 6 detik) terukur di kisaran 0.55-0.69, jauh di bawah angka
+    /// riset lab yang jadi acuan awal. Diturunkan ke 0.55 berdasarkan
+    /// pengukuran nyata ini -- kalibrasi ulang kalau ada data lebih banyak.
+    pub speaker_match_threshold: f32,
+
+    /// Path file penyimpanan profil suara. Wajib menunjuk ke direktori yang
+    /// di-mount dari host (lihat docker-compose.yml), karena filesystem
+    /// container sendiri ikut dibuang saat container dibuat ulang.
+    pub voice_profiles_path: String,
 }
 
 fn req(key: &str) -> Result<String, ConfigError> {
@@ -104,6 +116,11 @@ impl Config {
 
             dev_tools_enabled: opt("DEV_TOOLS_ENABLED", false)?,
             static_dir: opt("STATIC_DIR", "static".to_string())?,
+            speaker_match_threshold: opt("SPEAKER_MATCH_THRESHOLD", 0.55f32)?,
+            voice_profiles_path: opt(
+                "VOICE_PROFILES_PATH",
+                "data/voice_profiles.json".to_string(),
+            )?,
         })
     }
 }

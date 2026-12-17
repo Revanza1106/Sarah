@@ -7,3 +7,4 @@ node_modules/
 __pycache__/
 .venv/
 .chat-session
+ai-service/data/
